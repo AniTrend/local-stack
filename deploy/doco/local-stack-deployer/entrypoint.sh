@@ -34,7 +34,11 @@ tools/.venv/bin/python -m pip install --upgrade pip
 tools/.venv/bin/python -m pip install -r tools/requirements.txt
 
 echo "Running pre-deployment checks..."
-./stackctl.sh doctor --fix-network
+if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]]; then
+  ./stackctl.sh doctor
+else
+  ./stackctl.sh doctor --fix-network
+fi
 ./stackctl.sh sync
 
 case "$MODE" in

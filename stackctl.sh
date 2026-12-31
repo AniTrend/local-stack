@@ -72,6 +72,13 @@ tools_python() {
 	return 1
 }
 
+managed_preflight() {
+	local py selected
+	py="$(tools_python)" || { err "python3 is required for managed preflight"; return 1; }
+	selected="$(IFS=,; printf '%s' "$*")"
+	"$py" "$SCRIPT_DIR/pulumi-swarm/inventory.py" --stacks "$selected" --stack-dir "$STACKS_DIR"
+}
+
 log_render_setup_hint() {
 	log "Render toolchain setup:"
 	log "  python3 -m venv tools/.venv"
@@ -182,6 +189,11 @@ compose_config() {
 # Find a stack file by name with common fallbacks (.yml/.yaml in repo root)
 find_stack_file() {
 	local name="$1"
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]]; then
+		[[ -f "$STACKS_DIR/${name}.yml" ]] || return 1
+		printf '%s\n' "$STACKS_DIR/${name}.yml"
+		return 0
+	fi
 	local candidates=(
 		"$SCRIPT_DIR/stacks/${name}.yml"
 		"$SCRIPT_DIR/stacks/${name}.yaml"
@@ -637,7 +649,9 @@ cmd_up() {
 
 	check_command docker
 	ensure_swarm_info
-	ensure_traefik_network "$DRY_RUN"
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" != 1 ]]; then
+		ensure_traefik_network "$DRY_RUN"
+	fi
 
 	# Verify render dependencies before attempting any deployment.
 	# Deploying unrendered stacks causes broken ${VAR} placeholders and
@@ -676,10 +690,15 @@ cmd_up() {
 		fi
 	fi
 
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]]; then
+		managed_preflight "${TARGET_STACKS[@]}" || return 1
+	fi
+
 	for stack in "${TARGET_STACKS[@]}"; do
 		local file
 		if ! file="$(find_stack_file "$stack")"; then
 			err "Stack file not found for '$stack' in stacks/ or repo root (.yml/.yaml) -- skipping"
+			[[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]] && return 1
 			continue
 		fi
 		# Render stacks/*.yml → .rendered/*.rendered.yml before deploying.
@@ -693,7 +712,11 @@ cmd_up() {
 		if [[ "$DRY_RUN" = true ]]; then
 			log "DRY-RUN: would run: docker stack deploy -c $render_file $stack"
 			log "DRY-RUN: validating rendered file: $render_file"
-			compose_config "$render_file" >/dev/null || true
+			if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]]; then
+				compose_config "$render_file" >/dev/null || return 1
+			else
+				compose_config "$render_file" >/dev/null || true
+			fi
 		else
 			log "Deploying stack: $stack (rendered: $render_file)"
 			docker stack deploy -c "$render_file" "$stack"
@@ -745,6 +768,9 @@ cmd_down() {
 		esac
 	done
 
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 && "$REMOVE_NETWORK" = true ]]; then
+		err "--remove-network is forbidden in managed mode"; return 1
+	fi
 	check_command docker
 
 	log "Stacks to remove: ${TARGET_STACKS[*]}"
@@ -845,6 +871,10 @@ cmd_doctor() {
 				break ;;
 		esac
 	done
+
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 && ( "$FIX_NETWORK" = true || "$FIX_VOLUMES" = true ) ]]; then
+		err "Doctor fix flags are forbidden in managed mode"; return 1
+	fi
 
 	# Basic tooling
 	check_command docker
@@ -1199,19 +1229,47 @@ _secrets_deploy() {
 	local deployed=0
 	local skipped=0
 
-	# Decrypt all target services first (temp file + umask 077 + atomic move)
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 ]]; then
+		# Generate before selecting and validating the exact files to deploy.
+		local py
+		py="$(tools_python)" || return 1
+		"$py" "$SCRIPT_DIR/tools/generate_stacks.py" || return 1
+	fi
+
+	# Determine which stacks to deploy (deduped, one lookup per dir)
+	local -a stacks_to_deploy=()
+	for dir in "${dirs[@]}"; do
+		local rel_path="${dir#$SCRIPT_DIR/}"
+		local stack
+		if stack="$(_dir_to_stack "$rel_path")"; then
+			# Deduplicate: multiple services may reference the same stack.
+			local already=false
+			for s in ${stacks_to_deploy[@]+"${stacks_to_deploy[@]}"}; do
+				[[ "$s" == "$stack" ]] && already=true
+			done
+			if [[ "$already" = false ]]; then
+				stacks_to_deploy+=("$stack")
+			fi
+		else
+			log "NOTE: $rel_path not found in any stack file; will decrypt but not deploy"
+		fi
+	done
+
+	if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" = 1 && ${#stacks_to_deploy[@]} -gt 0 ]]; then
+		managed_preflight "${stacks_to_deploy[@]}" || return 1
+	fi
+
+	# Decrypt only after managed prerequisites are verified.
 	local -a decrypted_dirs=()
 	for dir in "${dirs[@]}"; do
 		local enc_file="$dir/.env.enc"
 		local env_file="$dir/.env"
-
 		if [[ ! -f "$enc_file" ]]; then
-			log "SKIP: $dir — no .env.enc file"
+			log "SKIP: $dir - no .env.enc file"
 			skipped=$((skipped+1))
 			continue
 		fi
-
-		log "Decrypting: $enc_file → $env_file"
+		log "Decrypting: $enc_file -> $env_file"
 		local tmp_env
 		tmp_env="$(mktemp "${env_file}.tmp.XXXXXXXXXX")"
 		local decrypt_ok=false
@@ -1220,34 +1278,15 @@ _secrets_deploy() {
 			decrypt_ok=true
 			decrypted_dirs+=("$dir")
 		else
-			err "Failed to decrypt $enc_file — skipping deploy for this service"
+			err "Failed to decrypt $enc_file; skipping deploy for this service"
 			rm -f "$tmp_env"
 			skipped=$((skipped+1))
 		fi
 	done
 
-	# Determine which stacks to deploy (deduped, one lookup per dir)
-	local -a stacks_to_deploy=()
-	for dir in "${dirs[@]}"; do
-		local rel_path="${dir#$SCRIPT_DIR/}"
-		local stack
-		if stack="$(_dir_to_stack "$rel_path")"; then
-			# Deduplicate — same stack may be referenced by multiple services
-			local already=false
-			for s in "${stacks_to_deploy[@]}"; do
-				[[ "$s" == "$stack" ]] && already=true
-			done
-			if [[ "$already" = false ]]; then
-				stacks_to_deploy+=("$stack")
-			fi
-		else
-			log "NOTE: $rel_path not found in any stack file — will decrypt but not deploy"
-		fi
-	done
-
 	if [[ ${#stacks_to_deploy[@]} -gt 0 ]]; then
 		# Regenerate stacks if needed (reuse up logic)
-		if command -v python3 >/dev/null 2>&1; then
+		if [[ "${LOCAL_STACK_MANAGED_EXTERNALS:-0}" != 1 ]] && command -v python3 >/dev/null 2>&1; then
 			log "Regenerating stacks before deploy..."
 			python3 "$SCRIPT_DIR/tools/generate_stacks.py" || log "Warning: stack generation failed"
 		fi
@@ -1311,6 +1350,10 @@ _secrets_clean() {
 }
 
 # Determine subcommand (default: up)
+case "${LOCAL_STACK_MANAGED_EXTERNALS-0}" in
+	0|1) ;;
+	*) err "LOCAL_STACK_MANAGED_EXTERNALS must be 0 or 1"; exit 2 ;;
+esac
 SUBCOMMAND="${1:-}"
 case "$SUBCOMMAND" in
 	up|down|status|logs|doctor|env|secrets|generate|sync|help|-h|--help)
