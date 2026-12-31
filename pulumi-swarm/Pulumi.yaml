@@ -1,0 +1,3 @@
+name: local-stack-prerequisites
+runtime: python
+description: Existing Swarm shared network and external volumes

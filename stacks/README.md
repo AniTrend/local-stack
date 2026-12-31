@@ -22,6 +22,11 @@
 
 ## Runbook
 
+For adopted Pulumi-managed external prerequisites, follow
+[the adoption and managed deployment runbook](../pulumi-swarm/README.md).
+Its restrictions supersede the legacy create/fix examples below for managed
+targets. Managed mode is not enabled by default.
+
 ### Using stackctl (preferred)
 
 `stackctl` (configured by the committed `.stackctl` at the repository root) is
